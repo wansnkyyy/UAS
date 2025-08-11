@@ -1,0 +1,179 @@
+# app.py
+import os
+import io
+from flask import Flask, render_template, redirect, url_for, request, flash, send_file
+from flask_sqlalchemy import SQLAlchemy
+from forms import CVForm
+import pdfkit
+
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+app = Flask(__name__)
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-key')
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(BASE_DIR, 'cv.db')
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+
+db = SQLAlchemy(app)
+
+# import models after db init
+from models import CV, Education, Experience, Skill, Certification
+
+# Configure pdfkit (adjust path if wkhtmltopdf not on PATH)
+WKHTMLTOPDF_PATH = os.environ.get('WKHTMLTOPDF_PATH', None)
+if WKHTMLTOPDF_PATH:
+    config = pdfkit.configuration(wkhtmltopdf=WKHTMLTOPDF_PATH)
+else:
+    config = None
+
+@app.route('/')
+def index():
+    cvs = CV.query.order_by(CV.id.desc()).all()
+    return render_template('index.html', cvs=cvs)
+
+@app.route('/cv/new', methods=['GET','POST'])
+def new_cv():
+    form = CVForm()
+    if form.validate_on_submit():
+        # create CV master
+        cv = CV(name=form.name.data.strip(), email=form.email.data.strip(), phone=form.phone.data.strip(), address=form.address.data.strip())
+        db.session.add(cv)
+        db.session.commit()
+        # add educations
+        for edu in form.educations.entries:
+            if edu.form.school.data:
+                e = Education(cv_id=cv.id, school=edu.form.school.data.strip(), degree=edu.form.degree.data.strip(), year=edu.form.year.data.strip())
+                db.session.add(e)
+        # experiences
+        for ex in form.experiences.entries:
+            if ex.form.company.data:
+                exobj = Experience(cv_id=cv.id, company=ex.form.company.data.strip(), role=ex.form.role.data.strip(), period=ex.form.period.data.strip(), description=ex.form.description.data.strip())
+                db.session.add(exobj)
+        # skills
+        for s in form.skills.entries:
+            if s.form.name.data:
+                sk = Skill(cv_id=cv.id, name=s.form.name.data.strip())
+                db.session.add(sk)
+        # certifications
+        for c in form.certs.entries:
+            if c.form.name.data:
+                cert = Certification(cv_id=cv.id, name=c.form.name.data.strip(), issuer=c.form.issuer.data.strip(), year=c.form.year.data.strip())
+                db.session.add(cert)
+        db.session.commit()
+        flash('CV berhasil dibuat', 'success')
+        return redirect(url_for('index'))
+    return render_template('form_cv.html', form=form, action='Buat CV')
+
+@app.route('/cv/<int:cv_id>')
+def view_cv(cv_id):
+    cv = CV.query.get_or_404(cv_id)
+    return render_template('cv_view.html', cv=cv)
+
+@app.route('/cv/<int:cv_id>/download')
+def download_cv(cv_id):
+    cv = CV.query.get_or_404(cv_id)
+    html = render_template('cv_view.html', cv=cv, for_pdf=True)
+    # options untuk wkhtmltopdf
+    options = {
+        'enable-local-file-access': None,
+        'page-size': 'A4',
+        'encoding': 'UTF-8',
+    }
+    pdf = pdfkit.from_string(html, False, options=options, configuration=config)
+    return send_file(io.BytesIO(pdf), attachment_filename=f"CV_{cv.name}.pdf", as_attachment=True)
+
+@app.route('/cv/<int:cv_id>/delete', methods=['POST'])
+def delete_cv(cv_id):
+    cv = CV.query.get_or_404(cv_id)
+    db.session.delete(cv)
+    db.session.commit()
+    flash('CV dihapus', 'info')
+    return redirect(url_for('index'))
+
+if __name__ == '__main__':
+    # create DB if not exists
+    from models import init_db
+    init_db(app)
+    # models.py
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import relationship
+from app import db
+
+class CV(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=False)
+    email = db.Column(db.String(120), nullable=False)
+    phone = db.Column(db.String(50), nullable=False)
+    address = db.Column(db.Text, nullable=False)
+
+    educations = relationship('Education', cascade='all, delete-orphan', backref='cv')
+    experiences = relationship('Experience', cascade='all, delete-orphan', backref='cv')
+    skills = relationship('Skill', cascade='all, delete-orphan', backref='cv')
+    certifications = relationship('Certification', cascade='all, delete-orphan', backref='cv')
+
+class Education(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    cv_id = db.Column(db.Integer, db.ForeignKey('CV.id'))
+    school = db.Column(db.String(200))
+    degree = db.Column(db.String(200))
+    year = db.Column(db.String(50))
+
+class Experience(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    cv_id = db.Column(db.Integer, db.ForeignKey('CV.id'))
+    company = db.Column(db.String(200))
+    role = db.Column(db.String(200))
+    period = db.Column(db.String(100))
+    description = db.Column(db.Text)
+
+class Skill(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    cv_id = db.Column(db.Integer, db.ForeignKey('CV.id'))
+    name = db.Column(db.String(120))
+
+class Certification(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    cv_id = db.Column(db.Integer, db.ForeignKey('CV.id'))
+    name = db.Column(db.String(200))
+    issuer = db.Column(db.String(200))
+    year = db.Column(db.String(50))
+
+
+def init_db(app):
+    with app.app_context():
+        db.create_all()
+        # forms.py
+from flask_wtf import FlaskForm
+from wtforms import StringField, TextAreaField, FieldList, FormField, SubmitField
+from wtforms.validators import DataRequired, Email
+from wtforms import Form
+
+class EducationForm(Form):
+    school = StringField('Universitas Bung Karno')
+    degree = StringField('-')
+    year = StringField('2025')
+
+class ExperienceForm(Form):
+    company = StringField('Perusahaan')
+    role = StringField('Jabatan')
+    period = StringField('Periode')
+    description = TextAreaField('Deskripsi')
+
+class SkillForm(Form):
+    name = StringField('Keterampilan')
+
+class CertForm(Form):
+    name = StringField('Nama Sertifikat')
+    issuer = StringField('Penerbit')
+    year = StringField('Tahun')
+
+class CVForm(FlaskForm):
+    name = StringField('Juwandi', validators=[DataRequired()])
+    email = StringField('Juwandi276@gamil.com', validators=[DataRequired(), Email()])
+    phone = StringField('085711612759', validators=[DataRequired()])
+    address = TextAreaField('kp mangga tugu selatan koja jakarta utara', validators=[DataRequired()])
+
+    educations = FieldList(FormField(EducationForm), min_entries=2, max_entries=6)
+    experiences = FieldList(FormField(ExperienceForm), min_entries=2, max_entries=8)
+    skills = FieldList(FormField(SkillForm), min_entries=3, max_entries=20)
+    certs = FieldList(FormField(CertForm), min_entries=1, max_entries=10)
+
+    submit = SubmitField('Simpan')
